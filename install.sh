@@ -1420,10 +1420,15 @@ generate_secrets() {
     X_UUID="$(tr 'A-Z' 'a-z' < /proc/sys/kernel/random/uuid)"
   fi
 
-  # Output labels differ between releases: "Private key/Public key" vs "PrivateKey/Password/Hash32".
+  # Output labels differ between releases:
+  #   old: "Private key/Public key"
+  #   mid: "PrivateKey/Password"
+  #   new: "PrivateKey/Password (PublicKey)/Hash32"
   out="$(xray x25519 2>&1)" || die "'xray x25519' failed."
+
   X_PRIV="$(awk -F': *' 'tolower($1) ~ /^private ?key$/ {print $2; exit}' <<<"$out" | tr -d '[:space:]')"
-  X_PUB="$(awk -F': *' 'tolower($1) ~ /^(public ?key|password)$/ {print $2; exit}' <<<"$out" | tr -d '[:space:]')"
+  X_PUB="$(awk -F': *' 'tolower($1) ~ /^(public ?key|password( \(publickey\))?)$/ {print $2; exit}' <<<"$out" | tr -d '[:space:]')"
+
   if ! valid_key "$X_PRIV" || ! valid_key "$X_PUB"; then
     die "Unexpected 'xray x25519' output format (labels: $(awk -F: 'NF>1 {printf "%s;", $1}' <<<"$out"))."
   fi

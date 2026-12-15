@@ -1076,7 +1076,7 @@ EOF
 renewal_dry_run() {
   local out
   info "certbot renew --dry-run (can take a minute)"
-  if out="$(certbot renew --dry-run 2>&1)"; then
+  if out="$(certbot renew --dry-run --no-random-sleep-on-renew 2>&1)"; then
     ok "Auto-renewal dry run passed"
   else
     warn "Auto-renewal dry run failed (last lines):"

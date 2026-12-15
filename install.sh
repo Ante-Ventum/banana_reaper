@@ -710,6 +710,596 @@ configure_ssh_and_firewall() {
   ok "SSH and firewall configured."
 }
 
+# --- nginx + certificate + stub site ----------------------------------------
+#
+# Order (same as the instruction):
+#   nginx on :80 -> Let's Encrypt (webroot) -> nginx re-configured for self-steal
+#   (HTTPS only on 127.0.0.1:8443) -> stub site -> checks.
+# Port 443 stays free for Xray (next block).
+
+readonly CERTBOT_ROOT="/var/www/certbot"
+readonly RENEWAL_HOOK="/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh"
+
+DOMAIN=""
+LE_EMAIL=""
+SITE_BRAND=""
+SITE_ROOT=""
+NGINX_CONF=""
+CERT_DIR=""
+NGINX_BACKUP_DIR=""
+HAS_IPV6=0
+
+domain_valid() {
+  local re='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$'
+  [[ "$1" =~ $re ]] && [[ ! "$1" =~ ^[0-9.]+$ ]]
+}
+
+email_valid() {
+  local re='^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$'
+  [[ "$1" =~ $re ]]
+}
+
+# example-site.com -> "Example Site"
+default_brand() {
+  local label="${DOMAIN%%.*}" word out=""
+  label="${label//-/ }"
+  for word in $label; do
+    out+="${word^} "
+  done
+  printf '%s' "${out% }"
+}
+
+choose_site_params() {
+  local ans re='^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$'
+
+  while :; do
+    ans="$(ask "Domain (its A record must point to this server)")"
+    ans="${ans,,}"
+    if domain_valid "$ans"; then
+      DOMAIN="$ans"
+      break
+    fi
+    warn "Enter a valid domain such as example.com (for IDN use the xn-- form)."
+  done
+
+  while :; do
+    ans="$(ask "E-mail for Let's Encrypt expiry notices (empty = none)")"
+    if [[ -z "$ans" ]]; then
+      LE_EMAIL=""
+      warn "No e-mail: you will not get certificate expiry warnings."
+      break
+    fi
+    if email_valid "$ans"; then
+      LE_EMAIL="$ans"
+      break
+    fi
+    warn "Enter a valid e-mail or leave it empty."
+  done
+
+  while :; do
+    ans="$(ask "Name shown on the stub site" "$(default_brand)")"
+    if [[ "$ans" =~ $re ]]; then
+      SITE_BRAND="$ans"
+      break
+    fi
+    warn "Use up to 40 ASCII letters, digits, spaces, dots or hyphens (you can edit the HTML later)."
+  done
+
+  SITE_ROOT="/var/www/${DOMAIN}"
+  NGINX_CONF="/etc/nginx/conf.d/${DOMAIN}.conf"
+  CERT_DIR="/etc/letsencrypt/live/${DOMAIN}"
+}
+
+preflight_nginx() {
+  local cmd port owner ufw_out
+  for cmd in nginx certbot curl openssl ss ip getent; do
+    command -v "$cmd" >/dev/null 2>&1 || die "'${cmd}' not found. Run the package installation block first."
+  done
+
+  for port in 80 8443; do
+    owner="$(ss -H -tlnp "sport = :${port}" 2>/dev/null || true)"
+    if [[ -n "$owner" && "$owner" != *nginx* ]]; then
+      die "Port ${port} is used by another service: ${owner}"
+    fi
+  done
+
+  if [[ -e /proc/net/if_inet6 ]]; then
+    HAS_IPV6=1
+  fi
+
+  if ufw_status_active; then
+    ufw_out="$(LC_ALL=C ufw status 2>/dev/null || true)"
+    if ! grep -qE '^80(/tcp)?[[:space:]]+ALLOW' <<<"$ufw_out"; then
+      warn "ufw is active but port 80 does not look allowed: certificate issuance will fail."
+    fi
+  fi
+}
+
+# --- DNS --------------------------------------------------------------------
+
+detect_public_ipv4() {
+  local url ip
+  for url in https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip; do
+    ip="$(curl -4 -fsS --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# true if any word of $1 is also a word of $2
+lists_intersect() {
+  local a b
+  for a in $1; do
+    for b in $2; do
+      if [[ "$a" == "$b" ]]; then
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+check_domain_dns() {
+  local ans pub server_v4 server_v6 a_rec aaaa_rec problem
+  local -a problems
+
+  info "Checking DNS for ${DOMAIN}"
+  pub="$(detect_public_ipv4 || true)"
+  server_v4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ' || true)"
+  server_v4="${pub:+$pub }${server_v4}"
+  server_v6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | tr 'A-Z' 'a-z' | tr '\n' ' ' || true)"
+  if [[ -z "$pub" ]]; then
+    warn "Could not detect the public IPv4 via external services; comparing with local addresses only."
+  fi
+
+  while :; do
+    problems=()
+    a_rec="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+    aaaa_rec="$(getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print tolower($1)}' | grep -v '^::ffff:' | sort -u | tr '\n' ' ' || true)"
+
+    if [[ -z "${a_rec// /}" ]]; then
+      problems+=("${DOMAIN} has no A record (yet). Create one pointing to this server and wait for DNS to update.")
+    elif ! lists_intersect "$a_rec" "$server_v4"; then
+      problems+=("A record(s) [${a_rec% }] do not match this server [${server_v4% }]. If you use Cloudflare, switch the record to 'DNS only' (grey cloud).")
+    fi
+    if [[ -n "${aaaa_rec// /}" ]] && ! lists_intersect "$aaaa_rec" "$server_v6"; then
+      problems+=("AAAA record(s) [${aaaa_rec% }] do not point to this server. Let's Encrypt prefers IPv6, so issuance will fail: delete the AAAA record.")
+    fi
+
+    if (( ${#problems[@]} == 0 )); then
+      ok "DNS: ${DOMAIN} -> ${a_rec% }"
+      return 0
+    fi
+
+    for problem in "${problems[@]}"; do
+      warn "$problem"
+    done
+    ans="$(ask "Enter = re-check DNS, 'skip' = continue anyway, 'abort' = stop")"
+    case "${ans,,}" in
+      skip)  warn "Continuing with a DNS mismatch: certificate issuance will probably fail."; return 0 ;;
+      abort) die "Aborted by user." ;;
+    esac
+  done
+}
+
+# --- nginx config -----------------------------------------------------------
+
+reload_nginx() {
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    systemctl reload nginx
+  else
+    systemctl restart nginx
+  fi
+}
+
+# Temporary config: only port 80 (ACME challenge + "ok").
+conf_http_only() {
+  local v6_80=""
+  if (( HAS_IPV6 )); then
+    v6_80="    listen [::]:80;"
+  fi
+  cat <<EOF
+# Managed by installer (temporary config for certificate issuance)
+server {
+    listen 80;
+${v6_80}
+    server_name ${DOMAIN};
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {
+        root ${CERTBOT_ROOT};
+    }
+
+    location / {
+        return 200 "ok";
+    }
+}
+EOF
+}
+
+# Final config: redirect on 80, HTTPS only on 127.0.0.1:8443 (REALITY "dest").
+conf_final() {
+  local v6_80="" listen_ssl
+  if (( HAS_IPV6 )); then
+    v6_80="    listen [::]:80;"
+  fi
+  if (( ${NGINX_HTTP2_ON:-0} )); then
+    listen_ssl=$'listen 127.0.0.1:8443 ssl;\n    http2 on;'
+  else
+    listen_ssl='listen 127.0.0.1:8443 ssl http2;'
+  fi
+  cat <<EOF
+# Managed by installer: self-steal site for REALITY
+server {
+    listen 80;
+${v6_80}
+    server_name ${DOMAIN};
+    server_tokens off;
+
+    location /.well-known/acme-challenge/ {
+        root ${CERTBOT_ROOT};
+    }
+
+    location / {
+        return 301 https://${DOMAIN}\$request_uri;
+    }
+}
+
+server {
+    ${listen_ssl}
+    server_name ${DOMAIN};
+    server_tokens off;
+
+    ssl_certificate     ${CERT_DIR}/fullchain.pem;
+    ssl_certificate_key ${CERT_DIR}/privkey.pem;
+
+    ssl_protocols TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:SSL:10m;
+
+    root ${SITE_ROOT};
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+}
+
+# install_nginx_conf GENERATOR -> write, `nginx -t`, reload; on error restore the previous file.
+install_nginx_conf() {
+  local generator="$1" had_prev=0 prev="" out
+  if [[ -f "$NGINX_CONF" ]]; then
+    had_prev=1
+    prev="$(cat "$NGINX_CONF")"
+  fi
+
+  "$generator" > "$NGINX_CONF"
+
+  if ! out="$(nginx -t 2>&1)"; then
+    warn "nginx -t failed:"
+    printf '%s\n' "$out" >&2
+    if (( had_prev )); then
+      printf '%s\n' "$prev" > "$NGINX_CONF"
+    else
+      rm -f "$NGINX_CONF"
+    fi
+    return 1
+  fi
+  reload_nginx || return 1
+}
+
+backup_nginx() {
+  NGINX_BACKUP_DIR="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)-nginx"
+  mkdir -p -m 700 "$BACKUP_ROOT" "$NGINX_BACKUP_DIR"
+  cp -a /etc/nginx "${NGINX_BACKUP_DIR}/nginx"
+  ok "Backup: ${NGINX_BACKUP_DIR}"
+}
+
+prepare_dirs() {
+  rm -f /etc/nginx/sites-enabled/default
+  mkdir -p "$SITE_ROOT" "$CERTBOT_ROOT"
+  chown -R www-data:www-data "$SITE_ROOT" "$CERTBOT_ROOT"
+}
+
+# --- certificate ------------------------------------------------------------
+
+# Valid and not expiring within 30 days.
+cert_valid() {
+  [[ -s "${CERT_DIR}/fullchain.pem" ]] \
+    && openssl x509 -checkend $((30 * 24 * 3600)) -noout -in "${CERT_DIR}/fullchain.pem" >/dev/null 2>&1
+}
+
+# Proves that nginx serves the webroot at the ACME path (the classic 404 mistake).
+check_acme_path() {
+  local dir="${CERTBOT_ROOT}/.well-known/acme-challenge" token="installer-check" loc pub rc=0
+  mkdir -p "$dir"
+  printf 'installer-ok' > "${dir}/${token}"
+  chmod 644 "${dir}/${token}"
+
+  loc="$(curl -fsS --max-time 10 -H "Host: ${DOMAIN}" "http://127.0.0.1/.well-known/acme-challenge/${token}" 2>/dev/null || true)"
+  pub="$(curl -fsS --max-time 10 "http://${DOMAIN}/.well-known/acme-challenge/${token}" 2>/dev/null || true)"
+  rm -f "${dir}/${token}"
+
+  if [[ "$loc" != "installer-ok" ]]; then
+    fail "nginx does not serve ${CERTBOT_ROOT} at /.well-known/acme-challenge/ (local check)."
+    rc=1
+  else
+    ok "nginx serves the ACME path locally"
+    if [[ "$pub" == "installer-ok" ]]; then
+      ok "http://${DOMAIN}/ is reachable from this server"
+    else
+      warn "http://${DOMAIN}/ is not reachable from here (may be NAT hairpin, or port 80 is closed in the hosting panel)."
+    fi
+  fi
+  return "$rc"
+}
+
+issue_certificate() {
+  local -a args=(certonly --webroot -w "$CERTBOT_ROOT" -d "$DOMAIN" --non-interactive --agree-tos --no-eff-email)
+  if [[ -n "$LE_EMAIL" ]]; then
+    args+=(-m "$LE_EMAIL")
+  else
+    args+=(--register-unsafely-without-email)
+  fi
+
+  if ! certbot "${args[@]}"; then
+    fail "certbot failed. Typical causes:"
+    fail "  - Timeout: port 80 is closed in ufw or in the hosting panel firewall"
+    fail "  - DNS: A record is wrong, or a stray AAAA record exists"
+    fail "  - Rate limit: too many certificates for this domain this week"
+    return 1
+  fi
+  [[ -s "${CERT_DIR}/fullchain.pem" && -s "${CERT_DIR}/privkey.pem" ]] || return 1
+}
+
+setup_renewal_hook() {
+  mkdir -p "$(dirname "$RENEWAL_HOOK")"
+  cat > "$RENEWAL_HOOK" <<'EOF'
+#!/bin/sh
+systemctl reload nginx
+EOF
+  chmod +x "$RENEWAL_HOOK"
+  ok "Renewal hook: ${RENEWAL_HOOK}"
+  if systemctl is-enabled --quiet certbot.timer 2>/dev/null; then
+    ok "certbot.timer is enabled (automatic renewal)"
+  else
+    warn "certbot.timer is not enabled; renewal may not run automatically."
+  fi
+}
+
+renewal_dry_run() {
+  local out
+  info "certbot renew --dry-run (can take a minute)"
+  if out="$(certbot renew --dry-run 2>&1)"; then
+    ok "Auto-renewal dry run passed"
+  else
+    warn "Auto-renewal dry run failed (last lines):"
+    printf '%s\n' "$out" | tail -n 15
+  fi
+}
+
+# --- stub site --------------------------------------------------------------
+
+render_stub_site() {
+  local tpl logo
+  IFS= read -r -d '' tpl <<'HTML' || true
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<!-- installer:stub -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>__BRAND__ — скоро запуск</title>
+<meta name="description" content="ERP-система __BRAND__: учёт, склад, финансы и аналитика в одном окне. Сайт в разработке.">
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E⚙️%3C/text%3E%3C/svg%3E">
+<style>
+:root{
+  --bg:#f6f8fb; --surface:#ffffff; --text:#0f172a; --muted:#5b6578; --line:#e3e8ef;
+  --accent:#2563eb; --accent2:#7c3aed; --accent-text:#ffffff; --glow:rgba(37,99,235,.14);
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#0b1020; --surface:#131a2e; --text:#e8ecf6; --muted:#98a2b8; --line:#232c45;
+    --accent:#5b8cff; --accent2:#a78bfa; --accent-text:#0b1020; --glow:rgba(91,140,255,.16);
+    color-scheme:dark;
+  }
+}
+*{box-sizing:border-box;margin:0}
+html{height:100%}
+body{
+  min-height:100%;display:flex;flex-direction:column;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  background:var(--bg);color:var(--text);line-height:1.55;
+  background-image:radial-gradient(60rem 30rem at 50% -10%,var(--glow),transparent 70%);
+  padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0);
+}
+header,main,footer{width:100%;max-width:64rem;margin:0 auto;padding:0 1.25rem}
+header{padding-top:1.75rem;display:flex;align-items:center;gap:.7rem}
+.logo{width:2.25rem;height:2.25rem;border-radius:.65rem;background:linear-gradient(135deg,var(--accent),var(--accent2));display:grid;place-items:center;color:#fff;font-weight:700}
+.brand{font-weight:650;letter-spacing:.2px}
+.brand span{color:var(--muted);font-weight:500}
+main{flex:1;display:flex;flex-direction:column;justify-content:center;padding-top:3rem;padding-bottom:3rem}
+.badge{align-self:flex-start;display:inline-flex;align-items:center;gap:.5rem;font-size:.85rem;color:var(--muted);border:1px solid var(--line);background:var(--surface);padding:.35rem .8rem;border-radius:999px}
+.dot{width:.5rem;height:.5rem;border-radius:50%;background:var(--accent);animation:pulse 1.8s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.dot{animation:none}}
+h1{font-size:clamp(2rem,6vw,3.6rem);line-height:1.1;letter-spacing:-.02em;margin:1.25rem 0 1rem;max-width:18ch}
+h1 em{font-style:normal;background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:clamp(1rem,2.2vw,1.2rem);color:var(--muted);max-width:42rem}
+.cta{margin-top:1.75rem;display:flex;flex-wrap:wrap;gap:.75rem}
+.btn{display:inline-block;text-decoration:none;font-weight:600;padding:.8rem 1.3rem;border-radius:.7rem;border:1px solid var(--line);color:var(--text);background:var(--surface)}
+.btn.primary{background:var(--accent);color:var(--accent-text);border-color:transparent}
+.btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.grid{margin-top:3rem;display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(13rem,1fr))}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:1rem;padding:1.2rem}
+.card .ico{font-size:1.4rem}
+.card h2{font-size:1.02rem;margin:.55rem 0 .3rem}
+.card p{font-size:.92rem;color:var(--muted)}
+footer{padding-top:1.25rem;padding-bottom:1.75rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem;display:flex;flex-wrap:wrap;justify-content:space-between;gap:.5rem}
+footer a{color:inherit}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo" aria-hidden="true">__LOGO__</div>
+  <div class="brand">__BRAND__</div>
+</header>
+
+<main>
+  <div class="badge"><span class="dot" aria-hidden="true"></span>Сайт в разработке</div>
+  <h1>ERP-система для вашего <em>бизнеса</em></h1>
+  <p class="lead">Мы готовим единую платформу для управления компанией: учёт, склад, продажи, финансы и аналитика в одном окне. Скоро здесь появится личный кабинет и демо-доступ.</p>
+  <div class="cta">
+    <a class="btn primary" href="mailto:info@__DOMAIN__?subject=Запрос%20по%20ERP">Оставить заявку</a>
+    <a class="btn" href="mailto:info@__DOMAIN__">info@__DOMAIN__</a>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="ico" aria-hidden="true">📦</div><h2>Склад и закупки</h2><p>Остатки, поставщики и движение товаров в реальном времени.</p></div>
+    <div class="card"><div class="ico" aria-hidden="true">💼</div><h2>Продажи и CRM</h2><p>Клиенты, заказы и счета без разрозненных таблиц.</p></div>
+    <div class="card"><div class="ico" aria-hidden="true">📊</div><h2>Финансы и отчёты</h2><p>Прозрачная аналитика и управленческая отчётность.</p></div>
+    <div class="card"><div class="ico" aria-hidden="true">🔗</div><h2>Интеграции</h2><p>Подключение к бухгалтерии, банкам и маркетплейсам.</p></div>
+  </div>
+</main>
+
+<footer>
+  <span>© __YEAR__ __BRAND__</span>
+  <span>__DOMAIN__</span>
+</footer>
+</body>
+</html>
+HTML
+  logo="${SITE_BRAND:0:1}"
+  logo="${logo^^}"
+  tpl="${tpl//__BRAND__/$SITE_BRAND}"
+  tpl="${tpl//__LOGO__/$logo}"
+  tpl="${tpl//__DOMAIN__/$DOMAIN}"
+  tpl="${tpl//__YEAR__/$(date +%Y)}"
+  printf '%s\n' "$tpl"
+}
+
+# Writes the stub only if there is no index.html, or the existing one is ours.
+install_stub_site() {
+  local index="${SITE_ROOT}/index.html"
+  if [[ -f "$index" ]] && ! grep -q 'installer:stub' "$index"; then
+    info "Keeping the existing ${index} (not created by the installer)."
+  else
+    render_stub_site > "$index"
+    ok "Stub site written: ${index}"
+  fi
+  chown -R www-data:www-data "$SITE_ROOT"
+}
+
+# --- checks (instruction, stage 3.6) ----------------------------------------
+
+verify_nginx_site() {
+  local fails=0 l80 l8443 res out rd
+
+  printf '\n%b\n' "${BOLD}nginx checks${NC}"
+
+  l80="$(ss -H -tlnp 'sport = :80' 2>/dev/null || true)"
+  if [[ "$l80" == *nginx* ]]; then
+    ok "nginx listens on :80"
+  else
+    fail "nginx does not listen on :80"
+    fails=$((fails + 1))
+  fi
+
+  l8443="$(ss -H -tlnp 'sport = :8443' 2>/dev/null || true)"
+  if [[ "$l8443" == *127.0.0.1:8443* && "$l8443" == *nginx* ]]; then
+    ok "nginx listens on 127.0.0.1:8443"
+  else
+    fail "nginx does not listen on 127.0.0.1:8443"
+    fails=$((fails + 1))
+  fi
+
+  res="$(curl -sS -o /dev/null -w '%{http_code} %{http_version}' --max-time 10 \
+    --resolve "${DOMAIN}:8443:127.0.0.1" "https://${DOMAIN}:8443/" 2>&1 || true)"
+  if [[ "$res" == "200 2" ]]; then
+    ok "https://${DOMAIN}:8443/ -> HTTP/2 200 (certificate verified)"
+  else
+    fail "https://${DOMAIN}:8443/ failed, got: ${res}"
+    fails=$((fails + 1))
+  fi
+
+  out="$(openssl s_client -connect 127.0.0.1:8443 -servername "$DOMAIN" -tls1_3 -alpn h2 </dev/null 2>/dev/null || true)"
+  if [[ "$out" == *TLSv1.3* && "$out" == *"ALPN protocol: h2"* ]]; then
+    ok "TLS 1.3 with ALPN h2 on 127.0.0.1:8443"
+  else
+    fail "TLS 1.3 / ALPN h2 not confirmed on 127.0.0.1:8443 (REALITY needs both)"
+    fails=$((fails + 1))
+  fi
+
+  rd="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 \
+    -H "Host: ${DOMAIN}" http://127.0.0.1/ 2>&1 || true)"
+  if [[ "$rd" == "301 https://${DOMAIN}/"* ]]; then
+    ok "http://${DOMAIN}/ redirects to https"
+  else
+    fail "port 80 redirect check failed, got: ${rd}"
+    fails=$((fails + 1))
+  fi
+
+  if (( fails > 0 )); then
+    die "${fails} nginx check(s) failed. See: nginx -t ; tail -n 20 /var/log/nginx/error.log"
+  fi
+  ok "All nginx checks passed."
+}
+
+configure_nginx_site() {
+  preflight_nginx
+  choose_site_params
+  check_domain_dns
+
+  printf '\n%b\n' "${BOLD}Plan${NC}"
+  printf '  Domain:          %s\n' "$DOMAIN"
+  printf '  E-mail:          %s\n' "${LE_EMAIL:-<none>}"
+  printf '  Stub site:       %s (%s)\n' "$SITE_BRAND" "$SITE_ROOT"
+  printf '  nginx config:    %s\n' "$NGINX_CONF"
+  printf '  HTTPS backend:   127.0.0.1:8443 (TLS 1.3, HTTP/2)\n'
+  printf '\n'
+
+  pause "Apply: nginx config, certificate for ${DOMAIN}, stub site"
+
+  backup_nginx
+  prepare_dirs
+
+  if cert_valid; then
+    ok "A valid certificate for ${DOMAIN} already exists: skipping issuance."
+  else
+    info "nginx: temporary config on port 80"
+    install_nginx_conf conf_http_only \
+      || die "Could not apply the temporary nginx config. Backup: ${NGINX_BACKUP_DIR}"
+    check_acme_path \
+      || die "Fix the nginx webroot setup and re-run the installer."
+    info "certbot: requesting certificate for ${DOMAIN}"
+    issue_certificate \
+      || die "Certificate was not issued. Fix the cause above and re-run the installer."
+    ok "Certificate issued: ${CERT_DIR}"
+  fi
+
+  setup_renewal_hook
+
+  info "nginx: final self-steal config"
+  install_nginx_conf conf_final \
+    || die "Could not apply the final nginx config (previous one restored). Backup: ${NGINX_BACKUP_DIR}"
+
+  install_stub_site
+  verify_nginx_site
+  renewal_dry_run
+
+  printf '\n'
+  info "Port 443 has no listener yet: the site opens in a browser once Xray is installed (next block)."
+  ok "nginx, certificate and stub site are ready."
+}
+
 main() {
   require_root
   collect_os
@@ -724,6 +1314,8 @@ main() {
   verify_installed
   pause "SSH port change and firewall (ufw)"
   configure_ssh_and_firewall
+  pause "nginx, Let's Encrypt certificate and stub site"
+  configure_nginx_site
 }
 
 main "$@"

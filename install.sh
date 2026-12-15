@@ -1300,6 +1300,483 @@ configure_nginx_site() {
   ok "nginx, certificate and stub site are ready."
 }
 
+# --- Xray (VLESS + REALITY + XHTTP, self-steal) -----------------------------
+#
+#   install Xray -> UUID / x25519 / shortIds -> config via jq (tested with
+#   `xray run -test`) -> start on :443 -> checks (incl. a real end-to-end proxy
+#   test through a temporary local client) -> client link + QR code.
+# Secrets are kept in /root/xray-selfsteal (mode 700/600).
+
+readonly XRAY_CONF="/usr/local/etc/xray/config.json"
+readonly XRAY_OUT_DIR="/root/xray-selfsteal"
+readonly XRAY_INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+readonly -a XRAY_PKGS=(jq qrencode unzip)
+
+X_UUID=""
+X_PRIV=""
+X_PUB=""
+X_PATH=""
+declare -a X_SIDS=()
+XRAY_LINK=""
+
+install_xray_packages() {
+  local pkg
+  local -a missing=()
+  for pkg in "${XRAY_PKGS[@]}"; do
+    if ! pkg_installed "$pkg"; then
+      missing+=("$pkg")
+    fi
+  done
+  if (( ${#missing[@]} > 0 )); then
+    info "Installing: ${missing[*]}"
+    apt_get install "${missing[@]}" || die "Could not install: ${missing[*]}"
+  fi
+}
+
+preflight_xray() {
+  local owner
+  [[ -n "$DOMAIN" ]] || die "Domain is not set: run the nginx block first."
+  [[ -s "${CERT_DIR}/fullchain.pem" ]] || die "No certificate in ${CERT_DIR}: run the nginx block first."
+
+  owner="$(ss -H -tlnp 'sport = :8443' 2>/dev/null || true)"
+  if [[ "$owner" != *127.0.0.1:8443* ]]; then
+    die "nothing listens on 127.0.0.1:8443: REALITY needs the nginx stub site there."
+  fi
+
+  owner="$(ss -H -tlnp 'sport = :443' 2>/dev/null || true)"
+  if [[ -n "$owner" && "$owner" != *xray* ]]; then
+    die "Port 443 is used by another service: ${owner}"
+  fi
+
+  if ufw_status_active; then
+    owner="$(LC_ALL=C ufw status 2>/dev/null || true)"
+    if ! grep -qE '^443(/tcp)?[[:space:]]+ALLOW' <<<"$owner"; then
+      warn "ufw is active but port 443 does not look allowed: clients will not connect."
+    fi
+  fi
+}
+
+install_xray() {
+  local script ans
+  local -a args=(install)
+
+  if command -v xray >/dev/null 2>&1; then
+    info "Xray is already installed: $(xray version 2>/dev/null | awk 'NR==1')"
+    ans="$(ask "Update to the latest release? (y/n)" "n")"
+    if [[ "${ans,,}" != y* ]]; then
+      return 0
+    fi
+  fi
+
+  info "Downloading the official Xray installer (XTLS/Xray-install, branch main)"
+  script="$(mktemp)"
+  if ! curl -fsSL --max-time 60 -o "$script" "$XRAY_INSTALL_URL"; then
+    rm -f "$script"
+    die "Could not download ${XRAY_INSTALL_URL} (check outbound access to github.com)."
+  fi
+  if [[ ! -s "$script" ]] || ! head -n1 "$script" | grep -q '^#!' || ! bash -n "$script"; then
+    rm -f "$script"
+    die "The downloaded Xray installer does not look like a valid shell script."
+  fi
+
+  if [[ -n "${XRAY_VERSION:-}" ]]; then
+    args+=(--version "$XRAY_VERSION")
+  fi
+  if ! bash "$script" "${args[@]}"; then
+    rm -f "$script"
+    die "Xray installation failed."
+  fi
+  rm -f "$script"
+  command -v xray >/dev/null 2>&1 || die "xray binary not found after installation."
+}
+
+# XHTTP needs Xray 24.x or newer.
+check_xray_version() {
+  local ver major
+  ver="$(xray version 2>/dev/null | awk 'NR==1 {print $2}')"
+  major="${ver%%.*}"
+  if ! [[ "$major" =~ ^[0-9]+$ ]]; then
+    warn "Could not parse the Xray version (${ver:-unknown}); continuing."
+    return 0
+  fi
+  if (( major < 24 )); then
+    die "Xray ${ver} is too old for XHTTP (need 24.x+). Re-run and choose to update."
+  fi
+  ok "Xray ${ver}"
+}
+
+# --- secrets ----------------------------------------------------------------
+
+valid_uuid()  { [[ "$1" =~ ^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$ ]]; }
+valid_key()   { [[ "$1" =~ ^[A-Za-z0-9_-]{43}$ ]]; }
+valid_sid()   { [[ "$1" =~ ^[0-9a-f]{16}$ ]]; }
+valid_xpath() { [[ "$1" =~ ^/[A-Za-z0-9_-]{4,32}$ ]]; }
+
+generate_secrets() {
+  local out i sid
+
+  X_UUID="$(xray uuid 2>/dev/null | tr -d '[:space:]' || true)"
+  if ! valid_uuid "$X_UUID"; then
+    X_UUID="$(tr 'A-Z' 'a-z' < /proc/sys/kernel/random/uuid)"
+  fi
+
+  # Output labels differ between releases: "Private key/Public key" vs "PrivateKey/Password/Hash32".
+  out="$(xray x25519 2>&1)" || die "'xray x25519' failed."
+  X_PRIV="$(awk -F': *' 'tolower($1) ~ /^private ?key$/ {print $2; exit}' <<<"$out" | tr -d '[:space:]')"
+  X_PUB="$(awk -F': *' 'tolower($1) ~ /^(public ?key|password)$/ {print $2; exit}' <<<"$out" | tr -d '[:space:]')"
+  if ! valid_key "$X_PRIV" || ! valid_key "$X_PUB"; then
+    die "Unexpected 'xray x25519' output format (labels: $(awk -F: 'NF>1 {printf "%s;", $1}' <<<"$out"))."
+  fi
+
+  X_SIDS=()
+  for i in 1 2 3; do
+    sid="$(openssl rand -hex 8)"
+    X_SIDS+=("$sid")
+  done
+  X_PATH="/$(openssl rand -hex 4)"
+}
+
+save_secrets() {
+  mkdir -p -m 700 "$XRAY_OUT_DIR"
+  (
+    umask 077
+    {
+      printf 'DOMAIN=%s\n' "$DOMAIN"
+      printf 'UUID=%s\n' "$X_UUID"
+      printf 'PRIVATE_KEY=%s\n' "$X_PRIV"
+      printf 'PUBLIC_KEY=%s\n' "$X_PUB"
+      printf 'SHORT_IDS=%s\n' "${X_SIDS[*]}"
+      printf 'XHTTP_PATH=%s\n' "$X_PATH"
+    } > "${XRAY_OUT_DIR}/secrets.env"
+  )
+  chmod 600 "${XRAY_OUT_DIR}/secrets.env"
+}
+
+# Returns 0 and fills X_* only if the saved file is complete and valid.
+load_saved_secrets() {
+  local f="${XRAY_OUT_DIR}/secrets.env" k v sid
+  [[ -f "$f" ]] || return 1
+  X_UUID="" X_PRIV="" X_PUB="" X_PATH=""
+  X_SIDS=()
+  while IFS='=' read -r k v; do
+    case "$k" in
+      UUID)        X_UUID="$v" ;;
+      PRIVATE_KEY) X_PRIV="$v" ;;
+      PUBLIC_KEY)  X_PUB="$v" ;;
+      XHTTP_PATH)  X_PATH="$v" ;;
+      SHORT_IDS)   read -r -a X_SIDS <<<"$v" ;;
+    esac
+  done < "$f"
+
+  valid_uuid "$X_UUID" && valid_key "$X_PRIV" && valid_key "$X_PUB" && valid_xpath "$X_PATH" || return 1
+  (( ${#X_SIDS[@]} > 0 )) || return 1
+  for sid in "${X_SIDS[@]}"; do
+    valid_sid "$sid" || return 1
+  done
+  return 0
+}
+
+choose_secrets() {
+  local ans
+  if load_saved_secrets; then
+    info "Found saved Xray secrets: ${XRAY_OUT_DIR}/secrets.env"
+    ans="$(ask "Reuse the saved UUID, keys and path? (y = reuse, n = generate new)" "y")"
+    if [[ "${ans,,}" == y* ]]; then
+      ok "Reusing saved secrets (existing clients keep working)."
+      return 0
+    fi
+    warn "Generating new secrets: existing client links will stop working."
+  fi
+  generate_secrets
+  ok "Generated UUID, x25519 key pair, ${#X_SIDS[@]} shortIds and a random XHTTP path."
+}
+
+# --- config -----------------------------------------------------------------
+
+# build_xray_config OUT_FILE TARGET_KEY   (TARGET_KEY = "dest" or "target")
+build_xray_config() {
+  local out="$1" key="$2" sids
+  sids="$(printf '%s\n' "${X_SIDS[@]}" | jq -R . | jq -s .)"
+  jq -n \
+    --arg uuid "$X_UUID" --arg priv "$X_PRIV" --arg domain "$DOMAIN" \
+    --arg path "$X_PATH" --arg key "$key" --argjson sids "$sids" '
+    {
+      log: {loglevel: "warning"},
+      inbounds: [
+        {
+          listen: "0.0.0.0",
+          port: 443,
+          protocol: "vless",
+          settings: {clients: [{id: $uuid}], decryption: "none"},
+          streamSettings: {
+            network: "xhttp",
+            xhttpSettings: {path: $path, mode: "auto"},
+            security: "reality",
+            realitySettings: (
+              {show: false, xver: 0, serverNames: [$domain], privateKey: $priv, shortIds: $sids}
+              + {($key): "127.0.0.1:8443"}
+            )
+          },
+          sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
+        }
+      ],
+      outbounds: [
+        {protocol: "freedom", tag: "direct"},
+        {protocol: "blackhole", tag: "block"}
+      ],
+      routing: {
+        domainStrategy: "AsIs",
+        rules: [
+          {type: "field", ip: ["geoip:private"], outboundTag: "block"},
+          {type: "field", protocol: ["bittorrent"], outboundTag: "block"}
+        ]
+      }
+    }' > "$out"
+}
+
+# Builds the config, validates it with `xray run -test` ("dest" first, then "target"), installs it.
+write_xray_config() {
+  local tmp cfg key out="" used="" user group
+  tmp="$(mktemp -d)"
+  cfg="${tmp}/config.json"
+
+  for key in dest target; do
+    build_xray_config "$cfg" "$key"
+    if out="$(xray run -test -config "$cfg" 2>&1)"; then
+      used="$key"
+      break
+    fi
+  done
+  if [[ -z "$used" ]]; then
+    rm -rf "$tmp"
+    fail "xray rejected the generated config:"
+    printf '%s\n' "$out" | tail -n 12 >&2
+    die "Config validation failed. The existing Xray config was not touched."
+  fi
+  if [[ "$used" == "target" ]]; then
+    info "This Xray release expects 'target' instead of 'dest' (handled)."
+  fi
+
+  if [[ -f "$XRAY_CONF" ]]; then
+    local bdir="${BACKUP_ROOT}/$(date +%Y%m%d-%H%M%S)-xray"
+    mkdir -p -m 700 "$BACKUP_ROOT" "$bdir"
+    cp -a "$XRAY_CONF" "${bdir}/config.json"
+    ok "Backup of the previous config: ${bdir}/config.json"
+  fi
+
+  mkdir -p "$(dirname "$XRAY_CONF")"
+  # The config holds the private key: readable only by root and the service's group.
+  user="$(systemctl show -p User --value xray 2>/dev/null || true)"
+  if [[ -z "$user" || "$user" == "root" ]]; then
+    install -m 600 -o root -g root "$cfg" "$XRAY_CONF"
+  else
+    group="$(id -gn "$user" 2>/dev/null || echo root)"
+    install -m 640 -o root -g "$group" "$cfg" "$XRAY_CONF"
+  fi
+  rm -rf "$tmp"
+  ok "Config written and validated: ${XRAY_CONF}"
+}
+
+start_xray() {
+  local i l443
+  systemctl enable xray >/dev/null 2>&1 || warn "Could not enable the xray service for autostart."
+  if ! systemctl restart xray; then
+    fail "xray failed to start:"
+    journalctl -u xray -n 25 --no-pager 2>/dev/null || true
+    die "Xray did not start."
+  fi
+  for i in {1..20}; do
+    l443="$(ss -H -tlnp 'sport = :443' 2>/dev/null || true)"
+    if [[ "$l443" == *xray* ]]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "xray is not listening on :443:"
+  journalctl -u xray -n 25 --no-pager 2>/dev/null || true
+  die "Xray started but does not listen on port 443."
+}
+
+# --- client link / QR -------------------------------------------------------
+
+build_client_link() {
+  printf 'vless://%s@%s:443?encryption=none&type=xhttp&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&path=%%2F%s&mode=auto#selfsteal-%s' \
+    "$X_UUID" "$DOMAIN" "$DOMAIN" "$X_PUB" "${X_SIDS[0]}" "${X_PATH#/}" "$DOMAIN"
+}
+
+show_client_info() {
+  local link="$1"
+
+  mkdir -p -m 700 "$XRAY_OUT_DIR"
+  (
+    umask 077
+    {
+      printf 'Link:\n%s\n\n' "$link"
+      printf 'Protocol:    VLESS\n'
+      printf 'Address:     %s\nPort:        443\n' "$DOMAIN"
+      printf 'UUID:        %s\nFlow:        (empty)\n' "$X_UUID"
+      printf 'Transport:   xhttp   Path: %s   Mode: auto\n' "$X_PATH"
+      printf 'Security:    reality   SNI: %s   Fingerprint: chrome\n' "$DOMAIN"
+      printf 'Public key:  %s\n' "$X_PUB"
+      printf 'Short IDs:   %s (any one)\n' "${X_SIDS[*]}"
+    } > "${XRAY_OUT_DIR}/client.txt"
+  )
+  chmod 600 "${XRAY_OUT_DIR}/client.txt"
+
+  printf '\n%b\n' "${BOLD}Client connection${NC}"
+  printf '  Protocol    VLESS\n'
+  printf '  Address     %s\n  Port        443\n' "$DOMAIN"
+  printf '  UUID        %s\n  Flow        (empty)\n' "$X_UUID"
+  printf '  Transport   xhttp   Path %s   Mode auto\n' "$X_PATH"
+  printf '  Security    reality   SNI %s   Fingerprint chrome\n' "$DOMAIN"
+  printf '  Public key  %s\n' "$X_PUB"
+  printf '  Short ID    %s\n' "${X_SIDS[0]}"
+  printf '\n%b\n%s\n\n' "${BOLD}Link${NC}" "$link"
+
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '%b\n' "${BOLD}QR code${NC} (scan it from the client app; enlarge the terminal if it looks cut off)"
+    qrencode -t ansiutf8 -m 2 "$link" || warn "Could not render the QR code in the terminal."
+    (
+      umask 077
+      qrencode -t png -s 8 -m 2 -o "${XRAY_OUT_DIR}/client.png" "$link" 2>/dev/null
+    ) || true
+  else
+    warn "qrencode not found: QR code skipped."
+  fi
+
+  printf '\n'
+  ok "Saved to ${XRAY_OUT_DIR}: client.txt, client.png (QR), secrets.env"
+  warn "The link and files contain your private connection data. Do not post them in chats or repositories."
+}
+
+# --- checks -----------------------------------------------------------------
+
+# Runs a temporary local Xray client against the server (127.0.0.1:443) and
+# fetches our public IP through it: proves keys, path, REALITY and XHTTP work together.
+proxy_self_test() {
+  local tmp cfg log port pid i out exp rc=1
+  tmp="$(mktemp -d)"
+  cfg="${tmp}/client.json"
+  log="${tmp}/client.log"
+
+  port=10808
+  if port_in_use "$port"; then
+    port="$(random_free_port)" || port=10809
+  fi
+
+  jq -n \
+    --argjson port "$port" --arg uuid "$X_UUID" --arg domain "$DOMAIN" \
+    --arg path "$X_PATH" --arg pbk "$X_PUB" --arg sid "${X_SIDS[0]}" '
+    {
+      log: {loglevel: "warning"},
+      inbounds: [{listen: "127.0.0.1", port: $port, protocol: "socks", settings: {auth: "noauth", udp: false}}],
+      outbounds: [{
+        protocol: "vless",
+        settings: {vnext: [{address: "127.0.0.1", port: 443, users: [{id: $uuid, encryption: "none"}]}]},
+        streamSettings: {
+          network: "xhttp",
+          xhttpSettings: {path: $path, mode: "auto"},
+          security: "reality",
+          realitySettings: {serverName: $domain, fingerprint: "chrome", publicKey: $pbk, shortId: $sid}
+        }
+      }]
+    }' > "$cfg"
+
+  xray run -config "$cfg" >"$log" 2>&1 &
+  pid=$!
+
+  for i in {1..20}; do
+    if port_in_use "$port"; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  out="$(curl -fsS --max-time 20 --socks5-hostname "127.0.0.1:${port}" https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+
+  exp="$(detect_public_ipv4 || true)"
+  if [[ "$out" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    if [[ -z "$exp" || "$out" == "$exp" ]]; then
+      ok "Proxy works end to end: traffic through VLESS+REALITY+XHTTP exits from ${out}"
+      rc=0
+    else
+      warn "Proxy answered, but the exit IP ${out} differs from this server's ${exp}."
+    fi
+  else
+    warn "End-to-end proxy test failed (no answer through the local client)."
+    if [[ -s "$log" ]]; then
+      warn "Client log (last lines):"
+      tail -n 8 "$log"
+    fi
+  fi
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+verify_xray() {
+  local fails=0 l443 l8443 code
+
+  printf '\n%b\n' "${BOLD}Xray checks${NC}"
+
+  if systemctl is-active --quiet xray 2>/dev/null; then
+    ok "xray service is active"
+  else
+    fail "xray service is not active"
+    fails=$((fails + 1))
+  fi
+
+  l443="$(ss -H -tlnp 'sport = :443' 2>/dev/null || true)"
+  if [[ "$l443" == *xray* ]]; then
+    ok "xray listens on :443"
+  else
+    fail "xray does not listen on :443"
+    fails=$((fails + 1))
+  fi
+
+  l8443="$(ss -H -tlnp 'sport = :8443' 2>/dev/null || true)"
+  if [[ "$l8443" == *127.0.0.1:8443* && "$l8443" == *nginx* ]]; then
+    ok "nginx listens on 127.0.0.1:8443"
+  else
+    fail "nginx does not listen on 127.0.0.1:8443"
+    fails=$((fails + 1))
+  fi
+
+  # A browser (no REALITY keys) must get the stub site with the real certificate.
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+    --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/" 2>&1 || true)"
+  if [[ "$code" == "200" ]]; then
+    ok "https://${DOMAIN}/ serves the stub site through Xray (certificate verified)"
+  else
+    fail "https://${DOMAIN}/ via :443 failed, got: ${code}"
+    fails=$((fails + 1))
+  fi
+
+  if (( fails > 0 )); then
+    journalctl -u xray -n 20 --no-pager 2>/dev/null || true
+    die "${fails} Xray check(s) failed. See: journalctl -u xray -e ; tail -n 20 /var/log/nginx/error.log"
+  fi
+
+  proxy_self_test || warn "The server side looks fine; verify with a real client (see the link below)."
+}
+
+configure_xray() {
+  preflight_xray
+  install_xray_packages
+  install_xray
+  check_xray_version
+  choose_secrets
+  save_secrets
+  write_xray_config
+  info "Starting Xray"
+  start_xray
+  verify_xray
+  XRAY_LINK="$(build_client_link)"
+  show_client_info "$XRAY_LINK"
+  ok "Xray is configured."
+}
+
 main() {
   require_root
   collect_os
@@ -1316,6 +1793,8 @@ main() {
   configure_ssh_and_firewall
   pause "nginx, Let's Encrypt certificate and stub site"
   configure_nginx_site
+  pause "Xray: install, keys, config, start, client link and QR code"
+  configure_xray
 }
 
 main "$@"

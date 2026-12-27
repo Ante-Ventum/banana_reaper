@@ -1515,7 +1515,7 @@ build_xray_config() {
           settings: {clients: [{id: $uuid}], decryption: "none"},
           streamSettings: {
             network: "xhttp",
-            xhttpSettings: {path: $path, mode: "auto"},
+            xhttpSettings: {path: $path, mode: "packet-up"},
             security: "reality",
             realitySettings: (
               {show: false, xver: 0, serverNames: [$domain], privateKey: $priv, shortIds: $sids}
@@ -1605,7 +1605,7 @@ start_xray() {
 # --- client link / QR -------------------------------------------------------
 
 build_client_link() {
-  printf 'vless://%s@%s:443?encryption=none&type=xhttp&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&path=%%2F%s&mode=auto#selfsteal-%s' \
+  printf 'vless://%s@%s:443?encryption=none&type=xhttp&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&path=%%2F%s&mode=packet-up#selfsteal-%s' \
     "$X_UUID" "$DOMAIN" "$DOMAIN" "$X_PUB" "${X_SIDS[0]}" "${X_PATH#/}" "$DOMAIN"
 }
 
@@ -1620,7 +1620,7 @@ show_client_info() {
       printf 'Protocol:    VLESS\n'
       printf 'Address:     %s\nPort:        443\n' "$DOMAIN"
       printf 'UUID:        %s\nFlow:        (empty)\n' "$X_UUID"
-      printf 'Transport:   xhttp   Path: %s   Mode: auto\n' "$X_PATH"
+      printf 'Transport:   xhttp   Path: %s   Mode: packet-up\n' "$X_PATH"
       printf 'Security:    reality   SNI: %s   Fingerprint: chrome\n' "$DOMAIN"
       printf 'Public key:  %s\n' "$X_PUB"
       printf 'Short IDs:   %s (any one)\n' "${X_SIDS[*]}"
@@ -1632,7 +1632,7 @@ show_client_info() {
   printf '  Protocol    VLESS\n'
   printf '  Address     %s\n  Port        443\n' "$DOMAIN"
   printf '  UUID        %s\n  Flow        (empty)\n' "$X_UUID"
-  printf '  Transport   xhttp   Path %s   Mode auto\n' "$X_PATH"
+  printf '  Transport   xhttp   Path %s   Mode packet-up\n' "$X_PATH"
   printf '  Security    reality   SNI %s   Fingerprint chrome\n' "$DOMAIN"
   printf '  Public key  %s\n' "$X_PUB"
   printf '  Short ID    %s\n' "${X_SIDS[0]}"
@@ -1680,7 +1680,7 @@ proxy_self_test() {
         settings: {vnext: [{address: "127.0.0.1", port: 443, users: [{id: $uuid, encryption: "none"}]}]},
         streamSettings: {
           network: "xhttp",
-          xhttpSettings: {path: $path, mode: "auto"},
+          xhttpSettings: {path: $path, mode: "packet-up"},
           security: "reality",
           realitySettings: {serverName: $domain, fingerprint: "chrome", publicKey: $pbk, shortId: $sid}
         }
